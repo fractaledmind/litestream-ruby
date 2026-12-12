@@ -100,7 +100,7 @@ jobs:
 
   darwin-arm64-install:
     needs: ["package"]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: ruby/setup-ruby@v1
         with:
