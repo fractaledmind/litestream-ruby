@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-12
+
 - Bundle Litestream 0.5.20, which fixes the connection leak during failed compactions (benbjohnson/litestream#1500) and makes compaction recover from more stalls ([@fractaledmind](https://github.com/fractaledmind/litestream-ruby/pull/92))
 - Keep Puma running through a phased restart: the Puma plugin's monitor took the Litestream it had just stopped for one that died, and stopped Puma before the workers had booted again ([@cole-robertson](https://github.com/fractaledmind/litestream-ruby/pull/90))
 - Raise the error that keeps `replicate` from starting, such as a missing executable or `LITESTREAM_INSTALL_DIR`, instead of a `NoMethodError`, and say why spawning it failed ([@cole-robertson](https://github.com/fractaledmind/litestream-ruby/pull/87))
