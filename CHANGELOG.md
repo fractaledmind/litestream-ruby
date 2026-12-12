@@ -1,5 +1,6 @@
 ## [Unreleased]
 
+- Keep Puma running through a phased restart: the Puma plugin's monitor took the Litestream it had just stopped for one that died, and stopped Puma before the workers had booted again ([@cole-robertson](https://github.com/fractaledmind/litestream-ruby/pull/90))
 - Raise the error that keeps `replicate` from starting, such as a missing executable or `LITESTREAM_INSTALL_DIR`, instead of a `NoMethodError`, and say why spawning it failed ([@cole-robertson](https://github.com/fractaledmind/litestream-ruby/pull/87))
 
 ## [0.16.1] - 2026-10-16
