@@ -157,4 +157,132 @@ class TestReplicateLock < ActiveSupport::TestCase
 
     assert_equal ["#{@dir}/.$NAME.sqlite3-litestream.lock"], paths
   end
+
+  def test_exec_starts_without_waiting_for_the_lock
+    holder = File.open(@lock_path, File::RDONLY | File::CREAT)
+    holder.flock(File::LOCK_EX)
+    pid = replicate(:async => true, "-exec" => "true")
+
+    assert wait_until { log == ["start #{pid}"] }, log.inspect
+  ensure
+    holder&.close
+  end
+
+  def test_a_config_it_cannot_parse_raises_instead_of_replicating_unlocked
+    File.write(Litestream.config_path, "dbs:\n  - path: [unclosed\n")
+
+    error = assert_raises(Litestream::Commands::CommandFailedException) { replicate(async: true) }
+
+    assert_match "Cannot read #{Litestream.config_path}", error.message
+    assert_empty log
+  end
+
+  def test_a_database_path_it_cannot_resolve_raises_instead_of_replicating_unlocked
+    ENV.delete("LITESTREAM_UNSET_PATH")
+    File.write(Litestream.config_path, "dbs:\n  - path: ${LITESTREAM_UNSET_PATH}\n")
+
+    error = assert_raises(Litestream::Commands::CommandFailedException) { replicate(async: true) }
+
+    assert_match "Cannot find where to lock", error.message
+    assert_empty log
+  end
+
+  def test_lock_paths_read_the_config_as_litestream_does
+    ENV["LITESTREAM_TEST_DIR"] = @dir
+    ENV.delete("LITESTREAM_UNSET_DIR")
+    File.write(Litestream.config_path, <<~YAML)
+      dbs:
+        - path: ${LITESTREAM_UNSET_DIR:-#{@dir}}/a.sqlite3
+        - path: #{@dir}/off
+        - &base
+          path: #{@dir}/c.sqlite3
+        - <<: *base
+          meta-path: ${LITESTREAM_TEST_DIR}/meta/d
+    YAML
+    File.write(File.join(@dir, "off"), "")
+
+    paths = Litestream::Commands.send(:lock_paths, ["litestream", "replicate", "--config", Litestream.config_path])
+
+    assert_equal [
+      "#{@dir}/.a.sqlite3-litestream.lock",
+      "#{@dir}/.c.sqlite3-litestream.lock",
+      "#{@dir}/.off-litestream.lock",
+      "#{@dir}/meta/d.lock"
+    ], paths
+  ensure
+    ENV.delete("LITESTREAM_TEST_DIR")
+  end
+
+  def test_a_bare_off_is_a_filename_as_it_is_for_litestream
+    Dir.chdir(@dir) do
+      File.write(Litestream.config_path, "dbs:\n  - path: off\n  - path: ~someone/db.sqlite3\n")
+
+      paths = Litestream::Commands.send(:lock_paths, ["litestream", "replicate", "--config", Litestream.config_path])
+
+      assert_equal ["#{File.realpath(@dir)}/.off-litestream.lock", "#{File.realpath(@dir)}/~someone/.db.sqlite3-litestream.lock"].sort, paths.map { _1.sub(@dir, File.realpath(@dir)) }
+    end
+  end
+
+  def test_the_last_config_flag_wins_as_it_does_for_litestream
+    other = File.join(@dir, "other.yml")
+    File.write(other, "dbs:\n  - path: #{@dir}/other.sqlite3\n")
+
+    paths = Litestream::Commands.send(:lock_paths, ["litestream", "replicate", "--config", Litestream.config_path, "-config", other])
+
+    assert_equal ["#{@dir}/.other.sqlite3-litestream.lock"], paths
+  end
+
+  def test_a_location_using_pid_raises
+    File.write(Litestream.config_path, "dbs:\n  - path: #{@dir}/db-$PID.sqlite3\n")
+
+    error = assert_raises(Litestream::Commands::CommandFailedException) { replicate(async: true) }
+
+    assert_match "uses $PID", error.message
+  end
+
+  def test_equals_form_flags_are_read_as_litestream_reads_them
+    other = File.join(@dir, "other.yml")
+    File.write(other, "dbs:\n  - path: #{@dir}/other.sqlite3\n")
+
+    paths = Litestream::Commands.send(:lock_paths, ["litestream", "replicate", "--config", Litestream.config_path, "-config=#{other}"])
+    assert_equal ["#{@dir}/.other.sqlite3-litestream.lock"], paths
+
+    holder = File.open(@lock_path, File::RDONLY | File::CREAT)
+    holder.flock(File::LOCK_EX)
+    pid = replicate(:async => true, "-exec=true" => nil)
+    assert wait_until { log == ["start #{pid}"] }, log.inspect
+  ensure
+    holder&.close
+  end
+
+  def test_a_config_from_stdin_raises_instead_of_replicating_unlocked
+    error = assert_raises(Litestream::Commands::CommandFailedException) { replicate(:async => true, "-config" => "-") }
+
+    assert_match "stdin", error.message
+    assert_empty log
+  end
+
+  def test_an_empty_exec_flag_still_waits_for_the_lock
+    holder = File.open(@lock_path, File::RDONLY | File::CREAT)
+    holder.flock(File::LOCK_EX)
+    capture_subprocess_io do
+      replicate(:async => true, "-exec=" => nil)
+      sleep 1
+    end
+
+    assert_empty log
+  ensure
+    holder&.close
+  end
+
+  def test_exec_in_the_config_starts_without_waiting_for_the_lock
+    File.write(Litestream.config_path, "exec: true\ndbs:\n  - path: #{@dir}/production.sqlite3\n")
+    holder = File.open(@lock_path, File::RDONLY | File::CREAT)
+    holder.flock(File::LOCK_EX)
+    pid = replicate(async: true)
+
+    assert wait_until { log == ["start #{pid}"] }, log.inspect
+  ensure
+    holder&.close
+  end
 end

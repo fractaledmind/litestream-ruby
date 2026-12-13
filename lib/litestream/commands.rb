@@ -1,4 +1,3 @@
-require "date"
 require "json"
 require "open3"
 require "rbconfig"
@@ -266,9 +265,18 @@ module Litestream
       # replicators can run on one database during a deploy overlap and upload
       # a corrupt LTX file (#84). A small script waits for a lock for each
       # database and then execs litestream, which holds the locks until it exits.
+      # With -exec, Litestream runs the app, so waiting would hold the new app
+      # back until the old container stops and fail the deploy's health check.
       def run_replicate(cmd, async:)
-        locks = lock_paths(cmd)
-        cmd = [RbConfig.ruby, File.join(__dir__, "lock_and_exec.rb"), *locks, "--", *cmd] if locks.any?
+        if flag(cmd, "exec").to_s.strip.empty?
+          # Spawning the script always succeeds, so check here what spawning
+          # litestream itself would have raised.
+          raise Errno::ENOENT, cmd.first unless File.exist?(cmd.first)
+          raise Errno::EACCES, cmd.first unless File.file?(cmd.first) && File.executable?(cmd.first)
+
+          locks = lock_paths(cmd)
+          cmd = [RbConfig.ruby, File.join(__dir__, "lock_and_exec.rb"), *locks, "--", *cmd] if locks.any?
+        end
         if async
           Process.spawn(*cmd)
         else
@@ -288,32 +296,131 @@ module Litestream
       end
 
       # Litestream 0.5.17's `databases` reports a `dir:` entry as the working
-      # directory, so the config file is read here. Each lock sits where
-      # Litestream keeps that database's state: `.<db>-litestream.lock` beside
-      # the database (or its meta-path), or `.litestream.lock` in a `dir:`.
+      # directory, so the config file is read here, the way Litestream reads
+      # it. Each lock sits where Litestream keeps that database's state:
+      # `.<db>-litestream.lock` beside the database (or its meta-path), or
+      # `.litestream.lock` in a `dir:`.
       def lock_paths(cmd)
-        flag = cmd.index { %w[--config -config].include?(_1) }
-        config_path = cmd[flag + 1] if flag
-        return [] unless config_path && File.file?(config_path)
+        config_path = flag(cmd, "config").to_s
+        config_path = ENV["LITESTREAM_CONFIG"].to_s if config_path.empty?
+        config_path = "/etc/litestream.yml" if config_path.empty?
+        if config_path == "-"
+          raise CommandFailedException, "Cannot lock the databases of a config read from stdin before replicating: pass a config file"
+        end
+        config_path = expand(config_path)
 
-        yaml = File.read(config_path)
-        yaml = yaml.gsub(/\$\{?(\w+)\}?/) { ENV.fetch($1, "") } if (cmd & %w[--no-expand-env -no-expand-env]).empty?
-        config = YAML.safe_load(yaml, permitted_classes: [Date, Time, Symbol], aliases: true)
-        Array(config&.dig("dbs")).filter_map do |db|
-          next unless db.is_a?(Hash)
-          if db["dir"]
-            File.join(expand(db["meta-dir"] || db["meta-path"] || db["dir"]), ".litestream.lock")
-          elsif db["meta-path"]
-            "#{expand(db["meta-path"])}.lock"
-          elsif db["path"]
-            path = expand(db["path"])
-            File.join(File.dirname(path), ".#{File.basename(path)}-litestream.lock")
-          end
+        # Without a config Litestream won't start, so there is nothing to lock.
+        return [] unless File.exist?(config_path)
+
+        yaml = begin
+          File.read(config_path)
+        rescue SystemCallError => e
+          raise CommandFailedException, "Cannot read #{config_path} to lock its databases before replicating: #{e.message}"
+        end
+        yaml = expand_env(yaml) unless [true, "true", "1", "t", "T", "TRUE", "True"].include?(flag(cmd, "no-expand-env"))
+        config = begin
+          raw_scalars(Psych.parse(yaml))
+        rescue Psych::Exception => e
+          raise CommandFailedException, "Cannot read #{config_path} to lock its databases before replicating: #{e.message}"
+        end
+        # Litestream also takes `exec:` from the config, and runs the app then.
+        return [] if config.is_a?(Hash) && present?(config["exec"])
+
+        dbs = config.is_a?(Hash) ? config.fetch("dbs", []) : nil
+        unless dbs.is_a?(Array)
+          raise CommandFailedException, "Cannot read #{config_path} to lock its databases before replicating: expected a `dbs:` list"
+        end
+
+        dbs.map do |db|
+          lock_path(db) or raise CommandFailedException,
+            "Cannot find where to lock #{db.inspect} from #{config_path} before replicating: give each database a `path:` or `dir:`"
         end.uniq.sort
       end
 
+      def lock_path(db)
+        return unless db.is_a?(Hash)
+
+        location = db.values_at("dir", "meta-dir", "meta-path", "path").compact.join
+        if location.include?(PID_PLACEHOLDER)
+          raise CommandFailedException, "Cannot lock #{db.inspect} before replicating: its location uses $PID, which differs for every process"
+        end
+
+        if present?(db["dir"])
+          File.join(expand(db["meta-dir"] || db["meta-path"] || db["dir"]), ".litestream.lock")
+        elsif present?(db["meta-path"])
+          "#{expand(db["meta-path"])}.lock"
+        elsif present?(db["path"])
+          path = expand(db["path"])
+          File.join(File.dirname(path), ".#{File.basename(path)}-litestream.lock")
+        end
+      end
+
+      # The last value Go's flag parser would see for -name, --name or
+      # -name=value: true for a bare flag that takes no value.
+      def flag(cmd, name)
+        value = nil
+        cmd.each_with_index do |arg, i|
+          if (match = arg.match(/\A--?#{Regexp.escape(name)}(?:=(.*))?\z/m))
+            value = match[1] || (%w[exec config].include?(name) ? cmd[i + 1] : true)
+          end
+        end
+        value
+      end
+
+      # Litestream expands the config with Go's os.Expand, taking a default
+      # from ${VAR:-default} and its own pid for $PID.
+      PID_PLACEHOLDER = "LITESTREAM_RUBY_PID_PLACEHOLDER"
+
+      def expand_env(text)
+        text.gsub(/\$(?:\{([*\#$@!?\-0-9])\}|\{([^}]*)\}|\{|([*\#$@!?\-0-9])|(\w*))/) do
+          key = $1 || $2 || $3 || $4
+          if $~[0] == "${" || $2 == "" then ""
+          elsif $4 == "" then "$"
+          else
+            name, default = key.split(":-", 2)
+            if name.empty? then ENV[key].to_s
+            elsif name == "PID" then PID_PLACEHOLDER
+            else
+              value = ENV[name].to_s
+              (default && value.empty?) ? default : value
+            end
+          end
+        end
+      end
+
+      # Litestream reads `path: off` as the file "off" and `path: ~` as no
+      # path, so scalars are kept as written rather than typed the Ruby way.
+      def raw_scalars(node, anchors = {})
+        result = case node
+        when Psych::Nodes::Document then raw_scalars(node.root, anchors)
+        when Psych::Nodes::Alias then anchors.fetch(node.anchor)
+        when Psych::Nodes::Sequence then node.children.map { raw_scalars(_1, anchors) }
+        when Psych::Nodes::Mapping
+          node.children.each_slice(2).each_with_object({}) do |(key, value), hash|
+            key = raw_scalars(key, anchors)
+            value = raw_scalars(value, anchors)
+            if key == "<<"
+              Array(value.is_a?(Hash) ? [value] : value).each { |merged| hash.merge!(merged) { |_, mine, _| mine } }
+            else
+              hash[key] = value
+            end
+          end
+        when Psych::Nodes::Scalar
+          (node.plain && %w[~ null Null NULL].include?(node.value)) ? nil : node.value
+        end
+        anchors[node.anchor] = result if node.respond_to?(:anchor) && node.anchor
+        result
+      end
+
+      # An unset environment variable expands to "", which would otherwise put
+      # the lock beside the working directory.
+      def present?(path) = !path.to_s.delete_prefix("sqlite3://").delete_prefix("sqlite://").strip.empty?
+
+      # Litestream expands only a leading "~" or "~/", never "~user".
       def expand(path)
-        File.expand_path(path.to_s.delete_prefix("sqlite3://").delete_prefix("sqlite://"))
+        path = path.to_s.delete_prefix("sqlite3://").delete_prefix("sqlite://")
+        path = Dir.home + path.delete_prefix("~") if path == "~" || path.start_with?("~/")
+        File.absolute_path(path)
       end
     end
   end
