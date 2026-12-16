@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+- Wait for a lock for each database before replicating, so a deploy overlap no longer runs two `litestream replicate` processes on one database (#84). `-exec` (or `exec:` in the config) starts without the lock, as before, and a config the gem can't read raises instead of replicating unlocked ([@cole-robertson](https://github.com/fractaledmind/litestream-ruby/pull/88))
+
 ## [0.16.2] - 2026-12-12
 
 - Bundle Litestream 0.5.20, which fixes the connection leak during failed compactions (benbjohnson/litestream#1500) and makes compaction recover from more stalls ([@fractaledmind](https://github.com/fractaledmind/litestream-ruby/pull/92))
